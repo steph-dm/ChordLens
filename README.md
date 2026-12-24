@@ -6,7 +6,7 @@ Analyze, explain, and explore chords from piano keys, MIDI note numbers, or name
 
 ChordLens accepts note sets and chord names. It returns interpretations, chord tones, voicing suggestions, and progression analysis. It does not manage MIDI events, devices, audio, or UI.
 
-> **Version 2.** This README describes ChordLens 2.0, which changes names, defaults and result shapes from 1.0.0. See the [changelog](CHANGELOG.md#200--2026-11-21) for what to change in existing code. If `npm view chordlens version` still prints 1.0.0, version 2 has not been published yet: install this checkout instead with `npm install ../ChordLens`.
+> **Version 2.** This README describes ChordLens 2.0, which changes names, defaults and result shapes from 1.0.0. See the [changelog](CHANGELOG.md#200--2026-12-24) for what to change in existing code.
 
 ## Quick start
 

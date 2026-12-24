@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 – 2026-11-21
+## 2.0.0 – 2026-12-24
 
 Version 1.0.0 on npm was a four-file chord detector. This release rewrites it and changes names, defaults and result shapes.
 
