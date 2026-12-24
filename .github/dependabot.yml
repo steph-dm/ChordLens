@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # The workflow pins actions to commit SHAs, which never change by themselves.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # Same rule as for npm packages: nothing younger than two weeks.
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ['*']

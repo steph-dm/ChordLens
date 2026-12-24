@@ -1,6 +1,6 @@
 {
   "name": "chordlens",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Explainable chord analysis, voicings, progressions for piano and MIDI notes",
   "author": "steph-dm",
   "license": "MIT",
@@ -8,47 +8,101 @@
     "type": "git",
     "url": "https://github.com/steph-dm/ChordLens.git"
   },
+  "homepage": "https://github.com/steph-dm/ChordLens#readme",
+  "bugs": {
+    "url": "https://github.com/steph-dm/ChordLens/issues"
+  },
   "type": "module",
   "exports": {
-    ".": { "types": "./chord-analyzer.d.ts", "import": "./chord-analyzer.js" },
-    "./notes": { "types": "./notes.d.ts", "import": "./notes.js" },
-    "./symbols": { "types": "./symbols.d.ts", "import": "./symbols.js" },
-    "./templates": { "types": "./templates.d.ts", "import": "./templates.js" }
+    ".": {
+      "types": "./chord-analyzer.d.ts",
+      "default": "./chord-analyzer.js"
+    },
+    "./notes": {
+      "types": "./notes.d.ts",
+      "default": "./notes.js"
+    },
+    "./symbols": {
+      "types": "./symbols.d.ts",
+      "default": "./symbols.js"
+    },
+    "./templates": {
+      "types": "./templates.d.ts",
+      "default": "./templates.js"
+    },
+    "./package.json": "./package.json"
   },
   "main": "chord-analyzer.js",
   "types": "chord-analyzer.d.ts",
   "sideEffects": false,
   "files": [
-    "chord-analyzer.js", "chord-analyzer.d.ts", "notes.js", "notes.d.ts",
-    "symbols.js", "symbols.d.ts", "templates.js", "templates.d.ts", "template-utils.js",
-    "harmony.js", "voicings.js", "options.js",
-    "README.md", "CHANGELOG.md", "docs/", "LICENSE"
+    "chord-analyzer.js",
+    "chord-analyzer.d.ts",
+    "notes.js",
+    "notes.d.ts",
+    "symbols.js",
+    "symbols.d.ts",
+    "templates.js",
+    "templates.d.ts",
+    "template-utils.js",
+    "cache.js",
+    "format.js",
+    "grammar.js",
+    "harmony.js",
+    "match.js",
+    "options.js",
+    "score.js",
+    "spelling.js",
+    "voicings.js",
+    "README.md",
+    "CHANGELOG.md",
+    "docs/API.md",
+    "docs/CHORDS.md",
+    "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=18"
   },
   "scripts": {
-    "test": "node tests/regression.js && node --test tests/*.test.js",
+    "test": "node --test tests/*.test.js",
     "test:coverage": "node --test --experimental-test-coverage tests/*.test.js",
     "test:browser": "node scripts/browser-check.js",
     "test:package": "node scripts/package-check.js",
-    "typecheck": "tsc -p tsconfig.types.json",
-    "docs:chords": "node scripts/generate-catalogue.js",
     "test:docs": "node scripts/check-docs.js",
-    "check": "npm test && npm run typecheck && npm run test:docs && npm run test:package",
+    "typecheck": "tsc -p tsconfig.types.json",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "docs:chords": "node scripts/generate-catalogue.js",
+    "check": "npm run lint && npm test && npm run typecheck && npm run test:docs && npm run test:package",
     "prepublishOnly": "npm run check",
     "benchmark": "node scripts/benchmark.js",
     "demo": "node examples/demo.js"
   },
   "keywords": [
     "music",
+    "music-theory",
     "chord",
+    "chord-detection",
+    "chord-recognition",
     "piano",
-    "detection",
-    "harmony"
+    "midi",
+    "harmony",
+    "voicing",
+    "roman-numerals"
   ],
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@playwright/test": "1.63.0",
+    "eslint": "10.15.0",
+    "globals": "17.14.0",
+    "prettier": "3.9.10",
     "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@eslint/config-array": "0.23.6",
+    "@eslint-community/regexpp": "4.12.2",
+    "brace-expansion": "5.0.12",
+    "minimatch": "11.0.10",
+    "@isaacs/nonrecursive-glob-match": "1.1.0"
   }
 }

@@ -24,7 +24,6 @@ test-results/
 .DS_Store
 Thumbs.db
 
-ChordFlow/
 .vscode/*
 !.vscode/extensions.json
 .idea/

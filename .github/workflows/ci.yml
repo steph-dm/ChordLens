@@ -1,50 +1,67 @@
 name: ChordLens checks
 on:
   push:
-    paths-ignore: ['ChordFlow/**']
   pull_request:
-    paths-ignore: ['ChordFlow/**']
 permissions:
   contents: read
+concurrency:
+  # A newer push cancels the run in progress for the same branch or pull request, except on main.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   library:
     strategy:
       matrix:
-        node: ['22.0.0', 24]
+        node: [22, 24]
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        # Node 22.0.0's npm.ps1 can resolve npm to a nonexistent global prefix.
+        # npm's PowerShell launcher has resolved npm to a nonexistent prefix on some Node 22 releases.
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            /*
-            !/ChordFlow/
-          sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      # Lint, tests, types, documentation examples and the installed-package check.
       - run: npm run check
-  browser:
+  runtime:
+    # The library itself supports older runtimes than the development tools do.
+    strategy:
+      matrix:
+        node: [18, 20]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            /*
-            !/ChordFlow/
-          sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      # The same command as on newer versions; here the shell expands the glob, not Node.
+      - run: npm test
+      - run: node examples/demo.js
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
       - run: npm run test:browser
+        env:
+          BROWSER: ${{ matrix.browser }}

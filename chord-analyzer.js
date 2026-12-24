@@ -1,15 +1,27 @@
-import { parseNote, parsePitch, noteToMidi, midiToNote, mod12, popcount, spellChordNote, parseInterval } from './notes.js';
-import { normalizeSymbol, parseChordSymbol } from './symbols.js';
+import { LruCache } from './cache.js';
+import { formatCandidates, noteRecords, singlePitchResult, summarize } from './format.js';
+import { analyzeHarmony, parseKey } from './harmony.js';
+import { findCandidates } from './match.js';
+import { midiToNote, noteToMidi, parseInterval, parseNote, parsePitch } from './notes.js';
+import { accidentalPreference, boolean, choice, defined, integer, objectOptions } from './options.js';
+import { inversionInfo, keyMasks } from './score.js';
+import { chooseRootName, plainName } from './spelling.js';
+import {
+  normalizeSymbol,
+  omissionSuffix,
+  omissionWords,
+  parseChordSymbol,
+  parseChordType,
+  splitOmissions,
+} from './grammar.js';
+import { compileTemplate, templateInternals } from './template-utils.js';
 import { TEMPLATES } from './templates.js';
-import { compileTemplate } from './template-utils.js';
-import { parseKey, contextName, analyzeHarmony } from './harmony.js';
-import { objectOptions, integer, boolean, choice } from './options.js';
 import { createVoicings } from './voicings.js';
 
 const DEFAULTS = Object.freeze({
-  useFlats: false,
+  accidentals: 'auto',
   maxResults: 10,
-  order: 'pitch',
+  order: 'degree',
   ranking: 'balanced',
   allowRootless: false,
   allowIncomplete: false,
@@ -17,386 +29,348 @@ const DEFAULTS = Object.freeze({
   rootHint: null,
   key: null,
   ambiguityThreshold: 6,
+  minScore: null,
 });
-const DETECT_OPTIONS = Object.keys(DEFAULTS);
-const BUILDER_OPTIONS = ['useFlats', 'order', 'spelling'];
-const rotate = (bits, root) => ((bits >>> root) | (bits << (12 - root))) & 4095;
+// `useFlats` is the older boolean form of `accidentals`.
+const DETECT_OPTIONS = [...Object.keys(DEFAULTS), 'useFlats'];
+const BUILDER_OPTIONS = ['accidentals', 'useFlats', 'order', 'spelling'];
+const SPELLING_OPTIONS = ['accidentals', 'useFlats'];
+const BUILT_IN = TEMPLATES.map(templateInternals);
+const COMPUTED_LIMIT = 256;
+const KEY_CACHE_LIMIT = 32;
+const INPUT = Object.freeze({
+  keys: {
+    label: 'Piano key',
+    min: 1,
+    max: 88,
+    offset: 20,
+    hint: 'use detectMidi() for MIDI numbers or detectNotes() for names',
+  },
+  midi: { label: 'MIDI note', min: 0, max: 127, offset: 0, hint: 'use detectNotes() for names such as "C4"' },
+});
 
+/** Validate detection options over a set of defaults and return the merged values. */
 function detectionOptions(options, defaults) {
   objectOptions(options, DETECT_OPTIONS);
-  const validated = { ...defaults, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) };
-  boolean(validated.useFlats, 'useFlats');
-  integer(validated.maxResults, 'maxResults', 0);
-  integer(validated.maxExtraNotes, 'maxExtraNotes', 0, 2);
-  integer(validated.ambiguityThreshold, 'ambiguityThreshold', 0, 100);
-  boolean(validated.allowRootless, 'allowRootless');
-  boolean(validated.allowIncomplete, 'allowIncomplete');
-  choice(validated.order, 'order', ['pitch', 'degree']);
-  choice(validated.ranking, 'ranking', ['balanced', 'bass', 'simple']);
-  if (validated.rootHint !== null && !parseNote(validated.rootHint)) throw new RangeError('rootHint must be a note name or null');
-  validated.hint = validated.rootHint === null ? null : parseNote(validated.rootHint);
-  validated.context = validated.key === null ? null : parseKey(validated.key);
-  return validated;
+  const merged = { ...defaults, ...defined(options), accidentals: accidentalPreference(options, defaults.accidentals) };
+  delete merged.useFlats;
+  integer(merged.maxResults, 'maxResults', 0);
+  integer(merged.maxExtraNotes, 'maxExtraNotes', 0, 2);
+  integer(merged.ambiguityThreshold, 'ambiguityThreshold', 0, 100);
+  boolean(merged.allowRootless, 'allowRootless');
+  boolean(merged.allowIncomplete, 'allowIncomplete');
+  choice(merged.order, 'order', ['pitch', 'degree']);
+  choice(merged.ranking, 'ranking', ['balanced', 'bass', 'simple']);
+  if (merged.minScore !== null && !Number.isFinite(merged.minScore))
+    throw new RangeError('minScore must be a number or null');
+  if (merged.rootHint !== null && !parseNote(merged.rootHint))
+    throw new RangeError('rootHint must be a note name or null');
+  if (merged.key !== null && typeof merged.key !== 'string')
+    throw new TypeError('key must be a string such as "C major", or null');
+  return merged;
 }
 
 function builderOptions(options, defaults) {
   objectOptions(options, BUILDER_OPTIONS);
   return {
-    useFlats: boolean(options.useFlats === undefined ? defaults.useFlats : options.useFlats, 'useFlats'),
+    accidentals: accidentalPreference(options, defaults.accidentals),
     order: choice(options.order === undefined ? defaults.order : options.order, 'order', ['pitch', 'degree']),
-    spelling: choice(options.spelling === undefined ? 'preserve' : options.spelling, 'spelling', ['preserve', 'simplify']),
+    spelling: choice(options.spelling === undefined ? 'preserve' : options.spelling, 'spelling', [
+      'preserve',
+      'simplify',
+    ]),
   };
 }
 
-function inputMidi(values, format) {
+/** Convert one of the three input formats to sorted, distinct MIDI numbers. */
+function readInput(values, format) {
   if (!Array.isArray(values)) throw new TypeError('Notes must be an array');
-  const midi = Array.from(values, value => {
+  const names = new Map();
+  const midi = Array.from(values, (value) => {
     if (format === 'notes') {
       const note = parsePitch(value);
-      if (!note) throw new RangeError(`Invalid note with octave: ${String(value)}`);
+      if (!note) {
+        const hint =
+          typeof value === 'number' ? ' (use detectMidi() for MIDI numbers or detectKeys() for piano keys)' : '';
+        throw new RangeError(`Invalid note with octave: ${String(value)}${hint}`);
+      }
+      if (!names.has(note.pitchClass)) names.set(note.pitchClass, new Set());
+      names.get(note.pitchClass).add(note.name);
       return note.midi;
     }
-    integer(value, format === 'keys' ? 'Piano key' : 'MIDI note', format === 'keys' ? 1 : 0, format === 'keys' ? 88 : 127);
-    return format === 'keys' ? value + 20 : value;
+    const { label, min, max, offset, hint } = INPUT[format];
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      const received = typeof value === 'string' ? `"${value}"` : String(value);
+      throw new RangeError(`${label} must be an integer from ${min} to ${max}; received ${received} (${hint})`);
+    }
+    return value + offset;
   });
-  return [...new Set(midi)].sort((a, b) => a - b);
-}
-
-function noteRecords(root, template, order) {
-  return (order === 'degree' ? template._degreeSorted : template._sorted).map(iv => ({
-    name: spellChordNote(root, template.labels[iv]), pitchClass: mod12(root.pitch + iv), interval: template.labels[iv],
-  }));
-}
-
-function inversionInfo(label, slash) {
-  if (slash) return { inversion: -1, inversionName: 'Slash', bassDegree: null };
-  if (label === 'R') return { inversion: 0, inversionName: 'Root Position', bassDegree: 'R' };
-  const degree = parseInterval(label)?.degree;
-  const index = degree === 3 ? 1 : degree === 5 ? 2 : degree === 7 ? 3 : 4;
-  const text = degree === 3 ? '1st Inversion' : degree === 5 ? '2nd Inversion' : degree === 7 ? '3rd Inversion' : `${label} in bass`;
-  return { inversion: index, inversionName: text, bassDegree: label };
-}
-
-function match(bits, template, options, slash) {
-  const extraBits = bits & ~template._ivBits;
-  const extraCount = popcount(extraBits);
-  if (extraCount > options.maxExtraNotes || (slash && extraCount > 0)) return null;
-  const rootMissing = !(bits & 1);
-  let required = template._reqBits;
-  if (rootMissing) {
-    const hasThird = [3, 4].some(iv => template.labels[iv]?.endsWith('3') && (bits & (1 << iv)));
-    const hasSeventh = [9, 10, 11].some(iv =>
-      ['7', 'b7', 'bb7'].includes(template.labels[iv]) && (bits & (1 << iv)));
-    if (slash || !options.allowRootless || !hasThird || !hasSeventh) return null;
-    required &= ~1;
+  // Keep the caller's spelling of a pitch class when they used only one.
+  const spelled = new Map();
+  for (const [pitchClass, used] of names) {
+    if (used.size === 1) spelled.set(pitchClass, [...used][0]);
   }
-  const missingRequired = required & ~bits;
-  let incomplete = false;
-  if (missingRequired) {
-    const isMajorOrMinorTriad = ['', 'm'].includes(template.symbol);
-    const missingOnlyFifth = missingRequired === (1 << 7);
-    if (!options.allowIncomplete || rootMissing || !isMajorOrMinorTriad || !missingOnlyFifth) return null;
-    incomplete = true;
-  }
-  const matchedCount = popcount(bits & template._ivBits);
-  if (matchedCount < (rootMissing || extraCount ? 3 : 2)) return null;
-  const omittedBits = template._ivBits & ~bits;
-  return { omittedBits, omittedCount: popcount(omittedBits), matchedCount,
-    exact: omittedBits === 0 && extraCount === 0, rootMissing, incomplete, extraBits, extraCount };
-}
-
-function scoreMatch(root, bass, template, match, slash, options) {
-  const bassIv = mod12(bass - root);
-  const label = template.labels[bassIv] ?? null;
-  const inv = inversionInfo(label, slash || label === null);
-  const rootBass = options.ranking === 'bass' ? 40 : options.ranking === 'simple' ? 10 : 24;
-  const exactBonus = options.ranking === 'bass' ? 25 : options.ranking === 'simple' ? 50 : 40;
-  const context = options.context ? -template.intervals.filter(iv => !options.context.pitchClasses.includes(mod12(root + iv))).length * 2 : 0;
-  const breakdown = {
-    bass: slash ? 2 : bassIv === 0 ? rootBass : options.ranking === 'simple' ? 10 : [0, 18, 12, 8, 5][inv.inversion] ?? 0,
-    completeness: match.exact ? exactBonus : 15,
-    commonness: 10 + template._weightScore,
-    omissions: -match.omittedCount * template._omitPenalty,
-    rootHint: options.hint?.pitch === root ? 60 : 0,
-    context, rootless: match.rootMissing ? -18 : 0,
-    incomplete: match.incomplete ? -12 : 0,
-    extraNotes: -match.extraCount * 28, slash: slash ? -20 : 0,
-    complexity: options.ranking === 'simple' ? -template._size : 0,
-  };
-  return { score: Object.values(breakdown).reduce((sum, value) => sum + value, 0), breakdown };
-}
-
-function describe(result) {
-  if (result.kind === 'note') return `Single note ${result.playedNotes[0].fullName}.`;
-  if (result.kind === 'octaves') return `${result.root} played in ${result.playedNotes.length} octaves.`;
-  const parts = [`${result.name}: ${result.matchedIntervals.join(', ')} present`];
-  if (result.omittedNotes.length) parts.push(`${result.omittedNotes.map(n => n.interval).join(', ')} omitted`);
-  if (result.rootMissing) parts.push('root inferred, not played');
-  if (result.incomplete) parts.push('possible incomplete triad');
-  if (result.extraNotes.length) parts.push(`${result.extraNotes.map(n => n.fullName).join(', ')} outside this chord`);
-  if (result.bassDegree && result.bassDegree !== 'R') parts.push(`${result.bassDegree} in bass`);
-  if (result.inversion === -1) parts.push(`non-chord bass ${result.bass}`);
-  if (result.ambiguous) parts.push('another interpretation scores similarly');
-  return parts.join('; ') + '.';
-}
-
-function intervalAnalysis(played) {
-  if (played.length !== 2) return null;
-  const semitones = played[1].midi - played[0].midi;
-  const names = ['Unison', 'Minor 2nd', 'Major 2nd', 'Minor 3rd', 'Major 3rd', 'Perfect 4th',
-    'Tritone', 'Perfect 5th', 'Minor 6th', 'Major 6th', 'Minor 7th', 'Major 7th'];
-  const simpleSemitones = semitones % 12;
-  const octaves = Math.floor(semitones / 12);
-  const name = semitones === 12 ? 'Octave' : simpleSemitones === 0 && octaves > 0 ? `${octaves} octaves` :
-    names[simpleSemitones] + (octaves ? ` + ${octaves} octave${octaves === 1 ? '' : 's'}` : '');
-  return { name, semitones, simpleSemitones, octaves, lower: { ...played[0] }, upper: { ...played[1] } };
+  return { midi: [...new Set(midi)].sort((a, b) => a - b), spelled };
 }
 
 export class ChordAnalyzer {
   #defaults;
-  #templates = [...TEMPLATES];
-  #bySymbol = new Map(TEMPLATES.map(t => [t.symbol, t]));
-  #cache = new Map();
-  #cacheSize;
-  #hits = 0;
-  #misses = 0;
+  #templates = [...BUILT_IN];
+  #bySymbol = new Map(BUILT_IN.map((t) => [t.symbol, t]));
+  #computed = new Map();
+  #keys = new Map();
+  #cache;
 
   constructor(options = {}) {
     objectOptions(options, [...DETECT_OPTIONS, 'cacheSize', 'templates']);
     const { cacheSize = 256, templates = [], ...defaults } = options;
-    this.#cacheSize = integer(cacheSize, 'cacheSize', 0, 4096);
-    detectionOptions(defaults, DEFAULTS);
-    this.#defaults = { ...DEFAULTS, ...Object.fromEntries(Object.entries(defaults).filter(([, value]) => value !== undefined)) };
+    this.#cache = new LruCache(integer(cacheSize, 'cacheSize', 0, 4096));
+    this.#defaults = detectionOptions(defaults, DEFAULTS);
+    if (this.#defaults.key !== null) this.#key(this.#defaults.key);
     if (!Array.isArray(templates)) throw new TypeError('templates must be an array');
     for (const template of templates) this.registerTemplate(template);
   }
 
-  get useFlats() { return this.#defaults.useFlats; }
-  set useFlats(value) { this.#defaults.useFlats = boolean(value, 'useFlats'); }
-  get maxResults() { return this.#defaults.maxResults; }
-  set maxResults(value) { this.#defaults.maxResults = integer(value, 'maxResults', 0); }
-  get templates() { return Object.freeze([...this.#templates]); }
+  get accidentals() {
+    return this.#defaults.accidentals;
+  }
+  set accidentals(value) {
+    this.#defaults.accidentals = choice(value, 'accidentals', ['auto', 'sharps', 'flats']);
+  }
+  get useFlats() {
+    return this.#defaults.accidentals === 'flats';
+  }
+  set useFlats(value) {
+    this.#defaults.accidentals = boolean(value, 'useFlats') ? 'flats' : 'sharps';
+  }
+  get maxResults() {
+    return this.#defaults.maxResults;
+  }
+  set maxResults(value) {
+    this.#defaults.maxResults = integer(value, 'maxResults', 0);
+  }
+  get templates() {
+    return Object.freeze(this.#templates.map((t) => t.template));
+  }
 
   registerTemplate(definition) {
     const template = compileTemplate(definition);
-    if (normalizeSymbol(template.symbol) !== template.symbol || /(?:no|omit)[35]$/.test(template.symbol) || this.#bySymbol.has(template.symbol) ||
-        parseChordSymbol('C' + template.symbol)?.symbol !== template.symbol) throw new RangeError('Custom symbol must be unique, canonical, and unambiguous');
-    this.#templates.push(template);
-    this.#bySymbol.set(template.symbol, template);
+    const { symbol } = template;
+    if (this.#bySymbol.has(symbol)) throw new RangeError(`Template symbol "${symbol}" is already registered`);
+    if (splitOmissions(symbol).omissions.length) {
+      throw new RangeError(`Template symbol "${symbol}" must not end in an omission such as no5`);
+    }
+    const canonical = normalizeSymbol(symbol);
+    if (canonical !== symbol) {
+      throw new RangeError(
+        `Template symbol "${symbol}" is an alias of "${canonical}"; register a symbol that is not already a chord name`,
+      );
+    }
+    if (parseChordSymbol('C' + symbol)?.symbol !== symbol) {
+      throw new RangeError(
+        `Template symbol "${symbol}" cannot be told apart from a root or bass note when it follows one`,
+      );
+    }
+    const t = templateInternals(template);
+    this.#templates.push(t);
+    this.#bySymbol.set(symbol, t);
+    this.#computed.clear();
     this.clearCache();
     return this;
   }
 
-  clearCache() { this.#cache.clear(); this.#hits = 0; this.#misses = 0; }
-  getCacheStats() { return { size: this.#cache.size, capacity: this.#cacheSize, hits: this.#hits, misses: this.#misses }; }
-
-  detect(keys, options = {}) { return this.#detect(inputMidi(keys, 'keys'), detectionOptions(options, this.#defaults)); }
-  detectMidi(notes, options = {}) { return this.#detect(inputMidi(notes, 'midi'), detectionOptions(options, this.#defaults)); }
-  detectNotes(notes, options = {}) { return this.#detect(inputMidi(notes, 'notes'), detectionOptions(options, this.#defaults)); }
-  analyze(keys, options = {}) { return this.#analyze(inputMidi(keys, 'keys'), detectionOptions(options, this.#defaults)); }
-  analyzeMidi(notes, options = {}) { return this.#analyze(inputMidi(notes, 'midi'), detectionOptions(options, this.#defaults)); }
-  analyzeNotes(notes, options = {}) { return this.#analyze(inputMidi(notes, 'notes'), detectionOptions(options, this.#defaults)); }
-
-  #analyze(midi, options) {
-    const all = this.#detect(midi, { ...options, maxResults: Math.max(options.maxResults, 2) });
-    const playedNotes = midi.map(n => midiToNote(n, options.useFlats));
-    const interval = intervalAnalysis(playedNotes);
-    const best = all[0];
-    let status = 'unknown';
-    if (!midi.length) status = 'empty';
-    else if (best?.kind === 'note') status = 'single-note';
-    else if (best?.kind === 'octaves') status = 'octaves';
-    else if (best) status = 'chord';
-    else if (interval) status = 'interval';
-    return { status, results: all.slice(0, options.maxResults), playedNotes, interval,
-      ambiguous: best?.ambiguous ?? false, scoreGap: all.length > 1 ? all[0].score - all[1].score : null,
-      explanation: best?.explanation ?? (interval ? `${interval.name}; no supported chord matches.` :
-        midi.length ? 'No supported chord matches these notes.' : 'No notes are sounding.') };
+  clearCache() {
+    this.#cache.clear();
+  }
+  getCacheStats() {
+    return this.#cache.stats();
   }
 
-  #detect(midi, options) {
-    if (!midi.length || options.maxResults === 0) return [];
-    const pitchClasses = [...new Set(midi.map(n => n % 12))];
+  detectKeys(keys, options = {}) {
+    return this.#detect(readInput(keys, 'keys'), this.#options(options));
+  }
+  detectMidi(notes, options = {}) {
+    return this.#detect(readInput(notes, 'midi'), this.#options(options));
+  }
+  detectNotes(notes, options = {}) {
+    return this.#detect(readInput(notes, 'notes'), this.#options(options));
+  }
+  analyzeKeys(keys, options = {}) {
+    return this.#analyze(readInput(keys, 'keys'), this.#options(options));
+  }
+  analyzeMidi(notes, options = {}) {
+    return this.#analyze(readInput(notes, 'midi'), this.#options(options));
+  }
+  analyzeNotes(notes, options = {}) {
+    return this.#analyze(readInput(notes, 'notes'), this.#options(options));
+  }
+  /** @deprecated Use detectKeys(); this takes piano keys 1–88, not MIDI numbers. */
+  detect(keys, options = {}) {
+    return this.detectKeys(keys, options);
+  }
+  /** @deprecated Use analyzeKeys(); this takes piano keys 1–88, not MIDI numbers. */
+  analyze(keys, options = {}) {
+    return this.analyzeKeys(keys, options);
+  }
+
+  // Per-call options plus the values derived from them once: hint, key and key masks.
+  #options(options) {
+    const merged = detectionOptions(options, this.#defaults);
+    merged.hint = merged.rootHint === null ? null : parseNote(merged.rootHint);
+    merged.context = merged.key === null ? null : this.#key(merged.key);
+    merged.keyMasks = merged.context?.masks ?? null;
+    return merged;
+  }
+
+  #key(text) {
+    let key = this.#keys.get(text);
+    if (!key) {
+      key = parseKey(text);
+      key.masks = keyMasks(key);
+      if (this.#keys.size >= KEY_CACHE_LIMIT) this.#keys.clear();
+      this.#keys.set(text, key);
+    }
+    return key;
+  }
+
+  #rank(midi, options) {
+    const pitchClasses = [...new Set(midi.map((note) => note % 12))];
     const bass = pitchClasses[0];
-    if (pitchClasses.length === 1) {
-      const played = midi.map(n => midiToNote(n, options.useFlats));
-      const root = played[0].name;
-      const result = { kind: played.length === 1 ? 'note' : 'octaves', name: played.length === 1 ? played[0].fullName : root + ' octaves',
-        fullName: played.length === 1 ? 'Single Note: ' + played[0].fullName : root + ' in multiple octaves', symbol: '',
-        root, rootPitchClass: bass, bass: root, bassPitchClass: bass, bassKey: played[0].key,
-        inversion: 0, inversionName: 'N/A', bassDegree: 'R', slash: null,
-        notes: [root], chordNotes: [{ name: root, pitchClass: bass, interval: 'R' }],
-        playedNotes: played.map(n => ({ ...n, interval: 'R' })), matchedNotes: played.map(n => ({ ...n, interval: 'R' })),
-        intervals: ['R'], matchedIntervals: ['R'], omittedNotes: [], extraNotes: [], inputNotes: played.map(n => n.fullName),
-        omittedCount: 0, matchedCount: 1, exact: true, rootMissing: false, incomplete: false,
-        score: 0, scoreBreakdown: {}, weight: 0, rank: 1, ambiguous: false, scoreGap: 0 };
-      result.explanation = describe(result);
-      return [result];
+    const mask = pitchClasses.reduce((bits, pitchClass) => bits | (1 << pitchClass), 0);
+    const id = [
+      mask,
+      bass,
+      options.ranking,
+      options.allowRootless,
+      options.allowIncomplete,
+      options.maxExtraNotes,
+      options.hint?.pitch ?? '',
+      options.context?.name ?? '',
+    ].join('|');
+    let candidates = this.#cache.get(id);
+    if (!candidates) {
+      candidates = findCandidates(pitchClasses, bass, this.#templates, options);
+      this.#cache.set(id, candidates);
     }
-    const mask = pitchClasses.reduce((bits, pc) => bits | (1 << pc), 0);
-    const cacheKey = [mask, bass, options.ranking, options.allowRootless, options.allowIncomplete, options.maxExtraNotes,
-      options.hint?.pitch ?? '', options.context?.name ?? ''].join('|');
-    let candidates = this.#cache.get(cacheKey);
-    if (candidates) {
-      this.#hits++;
-      this.#cache.delete(cacheKey);
-      this.#cache.set(cacheKey, candidates);
-    } else {
-      this.#misses++;
-      const unique = new Map();
-      const roots = options.allowRootless ? Array.from({ length: 12 }, (_, i) => i) : pitchClasses;
-      for (const slash of [false, true]) {
-        if (slash && pitchClasses.length <= 2) continue;
-        const inputMask = slash ? mask & ~(1 << bass) : mask;
-        for (const root of roots) {
-          if (slash && !(inputMask & (1 << root))) continue;
-          const bits = rotate(inputMask, root);
-          for (const template of this.#templates) {
-            // A separate slash bass must not be a chord tone of this template.
-            if (slash && (template._ivBits & (1 << mod12(bass - root)))) continue;
-            const matchedChord = match(bits, template, options, slash);
-            if (!matchedChord) continue;
-            const scored = scoreMatch(root, bass, template, matchedChord, slash, options);
-            const candidate = { root, template, match: matchedChord, slash, ...scored };
-            const id = root + '|' + template.symbol;
-            if (!unique.has(id) || unique.get(id).score < candidate.score) unique.set(id, candidate);
-          }
-        }
-      }
-      candidates = [...unique.values()].sort((a, b) => b.score - a.score || b.template.weight - a.template.weight ||
-        a.template._size - b.template._size || mod12(a.root - bass) - mod12(b.root - bass) || a.template.symbol.localeCompare(b.template.symbol));
-      if (this.#cacheSize) {
-        if (this.#cache.size >= this.#cacheSize) this.#cache.delete(this.#cache.keys().next().value);
-        this.#cache.set(cacheKey, candidates);
-      }
-    }
-    if (!candidates.length) return [];
-    const played = midi.map(n => midiToNote(n, options.useFlats));
-    const ambiguous = candidates.length > 1 && candidates[0].score - candidates[1].score <= options.ambiguityThreshold;
-    return candidates.slice(0, options.maxResults).map((candidate, index) => {
-      const { template, match: matchedChord } = candidate;
-      const rootName = options.hint?.pitch === candidate.root
-        ? options.hint.name
-        : contextName(candidate.root, options.context, options.useFlats);
-      const root = parseNote(rootName);
-      const chordNotes = noteRecords(root, template, options.order);
-      const tonesByPitchClass = new Map(chordNotes.map(n => [n.pitchClass, n]));
-      const bassNote = tonesByPitchClass.get(bass);
-      const bassName = bassNote?.name ?? contextName(bass, options.context, options.useFlats);
-      const inversion = inversionInfo(bassNote?.interval ?? null, candidate.slash || !bassNote);
-      const omittedNotes = chordNotes.filter(n => matchedChord.omittedBits & (1 << mod12(n.pitchClass - candidate.root)));
-      const matchedChordNotes = chordNotes.filter(n => !(matchedChord.omittedBits & (1 << mod12(n.pitchClass - candidate.root))));
-      const playedNotes = played.map(note => {
-        const tone = tonesByPitchClass.get(note.pitchClass);
-        const spelling = tone?.name ?? contextName(note.pitchClass, options.context, options.useFlats);
-        return { ...midiToNote(note.midi, options.useFlats, spelling), interval: tone?.interval ?? null };
-      });
-      const extraNotes = playedNotes.filter(n => matchedChord.extraBits & (1 << mod12(n.pitchClass - candidate.root)));
-      const suffix = template.symbol + (matchedChord.incomplete ? '(no5)' : '');
-      const slashName = bass !== candidate.root ? root.name + suffix + '/' + bassName : null;
-      const scoreGap = candidates[0].score - candidate.score;
-      const result = {
-        kind: 'chord',
-        name: slashName ?? root.name + suffix,
-        fullName: root.name + ' ' + template.fullName,
-        symbol: template.symbol,
-        root: root.name,
-        rootPitchClass: candidate.root,
-        bass: bassName,
-        bassPitchClass: bass,
-        bassKey: played[0].key,
-        ...inversion,
-        slash: slashName,
-        notes: chordNotes.map(note => note.name),
-        chordNotes,
-        playedNotes,
-        matchedNotes: playedNotes.filter(note => note.interval !== null),
-        intervals: chordNotes.map(note => note.interval),
-        matchedIntervals: matchedChordNotes.map(note => note.interval),
-        omittedNotes,
-        extraNotes,
-        inputNotes: played.map(note => note.fullName),
-        omittedCount: matchedChord.omittedCount,
-        matchedCount: matchedChord.matchedCount,
-        exact: matchedChord.exact,
-        rootMissing: matchedChord.rootMissing,
-        incomplete: matchedChord.incomplete,
-        score: candidate.score,
-        scoreBreakdown: { ...candidate.breakdown },
-        weight: template.weight,
-        rank: index + 1,
-        ambiguous: ambiguous && scoreGap <= options.ambiguityThreshold,
-        scoreGap,
-      };
-      result.explanation = describe(result);
-      return result;
-    });
+    return { candidates, bass };
+  }
+
+  #detect({ midi, spelled }, options) {
+    if (!midi.length || options.maxResults === 0) return [];
+    const spelling = { accidentals: options.accidentals, context: options.context, spelled };
+    if (midi.every((note) => note % 12 === midi[0] % 12)) return [singlePitchResult(midi, spelling)];
+    const { candidates, bass } = this.#rank(midi, options);
+    return formatCandidates(candidates, midi, bass, options, spelling);
+  }
+
+  #analyze(input, options) {
+    // Two results are needed to judge ambiguity even when the caller wants fewer.
+    const results = this.#detect(input, { ...options, maxResults: Math.max(options.maxResults, 2) });
+    const spelling = { accidentals: options.accidentals, context: options.context, spelled: input.spelled };
+    return summarize(results, input.midi, options.maxResults, spelling);
+  }
+
+  #plainNote(midi, options) {
+    objectOptions(options, SPELLING_OPTIONS);
+    const accidentals = accidentalPreference(options, this.#defaults.accidentals);
+    return midiToNote(midi, { spelling: plainName(midi % 12, { accidentals }) });
   }
 
   keyToNote(key, options = {}) {
-    objectOptions(options, ['useFlats']);
     integer(key, 'Piano key', 1, 88);
-    return midiToNote(key + 20, options.useFlats === undefined ? this.useFlats : options.useFlats);
+    return this.#plainNote(key + 20, options);
   }
   midiToNote(midi, options = {}) {
-    objectOptions(options, ['useFlats']);
-    return midiToNote(midi, options.useFlats === undefined ? this.useFlats : options.useFlats);
+    integer(midi, 'MIDI note', 0, 127);
+    return this.#plainNote(midi, options);
   }
-  noteToMidi(name, octave) { return noteToMidi(name, octave); }
+  noteToMidi(name, octave) {
+    return noteToMidi(name, octave);
+  }
   noteToKey(name, octave) {
     const midi = noteToMidi(name, octave);
     return midi !== null && midi >= 21 && midi <= 108 ? midi - 20 : null;
   }
 
-  getChordNotes(root, type = '', options = {}) {
-    const { useFlats, order, spelling } = builderOptions(options, this.#defaults);
-    let parsed = parseNote(root);
+  // Find the template for a chord type: a registered symbol, a name the grammar
+  // maps to one, or a chord built from the name's parts.
+  #resolveType(type) {
+    const split = splitOmissions(type);
+    if (split.repeated) return null;
+    const registered = this.#bySymbol.get(split.symbol);
+    if (registered) return { t: registered, omissions: split.omissions };
+    const parsed = parseChordType(type);
     if (!parsed) return null;
-    if (typeof type !== 'string') return null;
-    let symbol = normalizeSymbol(type);
-    const omissions = symbol.match(/^(.*?)(?:\(?((?:no|omit)[35])\)?)$/);
-    let omitDegree = null;
-    if (omissions) {
-      symbol = normalizeSymbol(omissions[1]);
-      omitDegree = Number(omissions[2].at(-1));
+    let t = this.#bySymbol.get(parsed.symbol) ?? this.#computed.get(parsed.symbol);
+    if (!t && parsed.definition) {
+      t = templateInternals(compileTemplate({ ...parsed.definition, category: 'computed' }, { allowAnySymbol: true }));
+      if (this.#computed.size >= COMPUTED_LIMIT) this.#computed.clear();
+      this.#computed.set(parsed.symbol, t);
     }
-    const template = this.#bySymbol.get(symbol);
-    if (!template) return null;
-    if (spelling === 'simplify') parsed = parseNote(contextName(parsed.pitch, null, useFlats));
-    const allNotes = noteRecords(parsed, template, order);
-    const omittedNotes = allNotes.filter(n => parseInterval(n.interval).degree === omitDegree);
-    if (omitDegree !== null && !omittedNotes.length) return null;
-    const notes = allNotes.filter(n => parseInterval(n.interval).degree !== omitDegree);
-    const canonical = template.symbol + (omitDegree === null ? '' : `(no${omitDegree})`);
-    return { root: parsed.name, rootPitchClass: parsed.pitch, symbol: canonical,
-      name: parsed.name + canonical, fullName: parsed.name + ' ' + template.fullName,
-      notes, chordNotes: notes.map(n => ({ ...n })), omittedNotes,
-      requiredIntervals: template.required.filter(iv => parseInterval(template.labels[iv]).degree !== omitDegree).map(iv => template.labels[iv]),
-      bass: parsed.name, bassPitchClass: parsed.pitch, ...inversionInfo('R', false) };
+    return t ? { t, omissions: parsed.omissions } : null;
+  }
+
+  getChordNotes(root, type = '', options = {}) {
+    const { accidentals, order, spelling } = builderOptions(options, this.#defaults);
+    let parsed = parseNote(root);
+    if (!parsed || typeof type !== 'string') return null;
+    const resolved = this.#resolveType(type);
+    if (!resolved) return null;
+    const { t, omissions } = resolved;
+    if (spelling === 'simplify') parsed = parseNote(chooseRootName(parsed.pitch, t, { accidentals }));
+    const allNotes = noteRecords(parsed, t, order);
+    const degree = (label) => parseInterval(label).degree;
+    // Every omitted degree must name a tone the chord actually has.
+    if (omissions.some((omitted) => !allNotes.some((note) => degree(note.interval) === omitted))) return null;
+    const chordNotes = allNotes.filter((note) => !omissions.includes(degree(note.interval)));
+    const symbol = t.symbol + omissionSuffix(omissions);
+    return {
+      root: parsed.name,
+      rootPitchClass: parsed.pitch,
+      symbol,
+      name: parsed.name + symbol,
+      fullName: parsed.name + ' ' + t.template.fullName + omissionWords(omissions),
+      category: t.template.category,
+      notes: chordNotes.map((note) => note.name),
+      chordNotes,
+      omittedNotes: allNotes.filter((note) => omissions.includes(degree(note.interval))),
+      requiredIntervals: t.template.required
+        .map((iv) => t.labels[iv])
+        .filter((label) => !omissions.includes(degree(label))),
+      bass: parsed.name,
+      bassPitchClass: parsed.pitch,
+      slashBass: null,
+      ...inversionInfo('R', false),
+    };
   }
 
   parseChord(value, options = {}) {
-    options = builderOptions(options, this.#defaults);
+    const builder = builderOptions(options, this.#defaults);
     const parsed = parseChordSymbol(value);
     if (!parsed) return null;
     const chord = this.getChordNotes(parsed.root, parsed.symbol, options);
-    if (!chord) return null;
-    if (parsed.bass !== null) {
-      const bassNote = chord.chordNotes.find(n => n.pitchClass === parsed.bassPitchClass);
-      chord.bass = options.spelling === 'simplify'
-        ? bassNote?.name ?? contextName(parsed.bassPitchClass, null, options.useFlats)
-        : parsed.bass;
-      chord.bassPitchClass = parsed.bassPitchClass;
-      Object.assign(chord, inversionInfo(bassNote?.interval ?? null, !bassNote));
-      chord.name += '/' + chord.bass;
-    }
+    if (!chord || parsed.bass === null) return chord;
+    const bassNote = chord.chordNotes.find((note) => note.pitchClass === parsed.bassPitchClass);
+    const simplified = bassNote?.name ?? plainName(parsed.bassPitchClass, { accidentals: builder.accidentals });
+    chord.bass = builder.spelling === 'simplify' ? simplified : parsed.bass;
+    chord.bassPitchClass = parsed.bassPitchClass;
+    chord.slashBass = chord.bass;
+    Object.assign(chord, inversionInfo(bassNote?.interval ?? null, !bassNote));
+    chord.name += '/' + chord.bass;
+    if (chord.bassPitchClass !== chord.rootPitchClass) chord.fullName += ' over ' + chord.bass;
     return chord;
   }
 
   getChordTypes() {
-    return this.#templates.map(t => ({ symbol: t.symbol, displaySymbol: t.symbol || '(major)', fullName: t.fullName,
-      category: t.category, intervalCount: t.intervals.length, intervals: t._degreeSorted.map(iv => t.labels[iv]),
-      requiredIntervals: t.required.map(iv => t.labels[iv]) }));
+    return this.#templates.map((t) => ({
+      symbol: t.symbol,
+      displaySymbol: t.symbol || '(major)',
+      fullName: t.template.fullName,
+      category: t.template.category,
+      intervalCount: t.size,
+      intervals: t.degreeSorted.map((iv) => t.labels[iv]),
+      requiredIntervals: t.template.required.map((iv) => t.labels[iv]),
+    }));
   }
 
   generateVoicings(chordName, options = {}) {
@@ -407,13 +381,13 @@ export class ChordAnalyzer {
 
   analyzeProgression(chords, options = {}) {
     if (!Array.isArray(chords)) throw new TypeError('Progression must be an array');
-    const parsed = Array.from(chords, (c, index) => {
-      const name = typeof c === 'string' ? c : c?.kind === 'chord' ? c.name : null;
+    const parsed = Array.from(chords, (entry, index) => {
+      const name = typeof entry === 'string' ? entry : entry?.kind === 'chord' ? entry.name : null;
       const chord = name === null ? null : this.parseChord(name);
       if (!chord) throw new RangeError(`Unsupported chord at progression index ${index}`);
       return chord;
     });
-    return analyzeHarmony(parsed, options);
+    return analyzeHarmony(parsed, options, { accidentals: this.#defaults.accidentals });
   }
 }
 

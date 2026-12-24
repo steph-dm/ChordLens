@@ -2,10 +2,12 @@
 // intervals: semitones above root
 // required:  must be present, the rest can be omitted
 // labels:    interval function names
-// weight:    common chords rank higher
+// weight:    common chords rank higher (0-100)
+// category:  inferred from the roles unless given
 
-import { compileTemplates } from './template-utils.js';
+import { compileTemplate as compile, compileTemplates } from './template-utils.js';
 
+// prettier-ignore
 const DEFINITIONS = [
 
   { symbol: '5', fullName: 'Power Chord',
@@ -60,11 +62,11 @@ const DEFINITIONS = [
     intervals: [0, 3, 7, 11], required: [0, 3, 11],
     labels: { 0: 'R', 3: 'b3', 7: '5', 11: '7' }, weight: 68 },
 
-  { symbol: 'augMaj7', fullName: 'Augmented Major 7th',
+  { symbol: 'maj7#5', fullName: 'Major 7th Sharp 5',
     intervals: [0, 4, 8, 11], required: [0, 4, 8, 11],
     labels: { 0: 'R', 4: '3', 8: '#5', 11: '7' }, weight: 65 },
 
-  { symbol: 'aug7', fullName: 'Augmented 7th',
+  { symbol: '7#5', fullName: 'Dominant 7th Sharp 5',
     intervals: [0, 4, 8, 10], required: [0, 4, 8, 10],
     labels: { 0: 'R', 4: '3', 8: '#5', 10: 'b7' }, weight: 65 },
 
@@ -241,10 +243,52 @@ const DEFINITIONS = [
   { symbol: '7sus4b9', fullName: 'Dominant 7th Suspended 4th Flat 9',
     intervals: [0, 1, 5, 7, 10], required: [0, 1, 5, 10],
     labels: { 0: 'R', 1: 'b9', 5: '4', 7: '5', 10: 'b7' }, weight: 48 },
-];
 
+  { symbol: '7b9#11', fullName: 'Dominant 7th Flat 9 Sharp 11',
+    intervals: [0, 1, 4, 6, 7, 10], required: [0, 1, 4, 6, 10],
+    labels: { 0: 'R', 1: 'b9', 4: '3', 6: '#11', 7: '5', 10: 'b7' }, weight: 40 },
+
+  { symbol: '7#9#11', fullName: 'Dominant 7th Sharp 9 Sharp 11',
+    intervals: [0, 3, 4, 6, 7, 10], required: [0, 3, 4, 6, 10],
+    labels: { 0: 'R', 3: '#9', 4: '3', 6: '#11', 7: '5', 10: 'b7' }, weight: 40 },
+
+  { symbol: '13#9', fullName: 'Dominant 13th Sharp 9',
+    intervals: [0, 3, 4, 7, 9, 10], required: [0, 3, 4, 9, 10],
+    labels: { 0: 'R', 3: '#9', 4: '3', 7: '5', 9: '13', 10: 'b7' }, weight: 30 },
+
+  // Weights under 20 mark chords that are respellings of far more common ones
+  // (Cm7#5 = Abadd9/C, Cmb6 = Abmaj7/C, CdimMaj7 = B/C). Scoring only credits
+  // them with their own root in the bass; see SCORING.rareBelow.
+  { symbol: 'm7#5', fullName: 'Minor 7th Sharp 5',
+    intervals: [0, 3, 8, 10], required: [0, 3, 8, 10],
+    labels: { 0: 'R', 3: 'b3', 8: '#5', 10: 'b7' }, weight: 10 },
+
+  { symbol: 'mb6', fullName: 'Minor Flat 6',
+    intervals: [0, 3, 7, 8], required: [0, 3, 7, 8],
+    labels: { 0: 'R', 3: 'b3', 7: '5', 8: 'b6' }, weight: 10 },
+
+  { symbol: 'm9b5', fullName: 'Half-Diminished 9th',
+    intervals: [0, 2, 3, 6, 10], required: [0, 2, 3, 6, 10],
+    labels: { 0: 'R', 2: '9', 3: 'b3', 6: 'b5', 10: 'b7' }, weight: 40 },
+
+  { symbol: 'dimMaj7', fullName: 'Diminished Major 7th',
+    intervals: [0, 3, 6, 11], required: [0, 3, 6, 11],
+    labels: { 0: 'R', 3: 'b3', 6: 'b5', 11: '7' }, weight: 10 },
+
+  { symbol: 'maj7sus4', fullName: 'Major 7th Suspended 4th',
+    intervals: [0, 5, 7, 11], required: [0, 5, 11],
+    labels: { 0: 'R', 5: '4', 7: '5', 11: '7' }, weight: 30 },
+
+  // The altered dominant: b9, #9, b5 and b13 over a 3-b7 shell. The #9 and b13
+  // are required so that the name is only offered for a clearly altered sound.
+  { symbol: '7alt', fullName: 'Altered Dominant 7th',
+    intervals: [0, 1, 3, 4, 6, 8, 10], required: [0, 3, 4, 8, 10],
+    labels: { 0: 'R', 1: 'b9', 3: '#9', 4: '3', 6: 'b5', 8: 'b13', 10: 'b7' }, weight: 20 },
+];
 
 const TEMPLATES = compileTemplates(DEFINITIONS);
 
 export { TEMPLATES };
-export { compileTemplate, compileTemplates } from './template-utils.js';
+// The public compiler takes a definition only; internal options stay internal.
+const compileTemplate = (definition) => compile(definition);
+export { compileTemplate, compileTemplates };

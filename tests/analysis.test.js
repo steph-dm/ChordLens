@@ -24,19 +24,33 @@ test('duplicates, octaves, limits, and validation have consistent outcomes', () 
   assert.deepEqual(a.detect([40, 40]), a.detect([40]));
   assert.equal(a.detect([28, 40, 52])[0].kind, 'octaves');
   assert.deepEqual(a.detect([40, 40, 44, 47]), a.detect([40, 44, 47]));
-  for (const notes of [[], [40], [40, 40], [28, 40], [40, 44, 47]]) assert.deepEqual(a.detect(notes, { maxResults: 0 }), []);
+  for (const notes of [[], [40], [40, 40], [28, 40], [40, 44, 47]])
+    assert.deepEqual(a.detect(notes, { maxResults: 0 }), []);
   for (const maxResults of [-1, 1.5, '2', null, NaN, Infinity]) {
     assert.throws(() => a.detect([40], { maxResults }), RangeError);
     assert.throws(() => new ChordAnalyzer({ maxResults }), RangeError);
   }
-  for (const bad of [{ useFlats: 'false' }, { allowRootless: 1 }, { ranking: 'anything' }, { maxExtraNotes: 3 },
-    { ambiguityThreshold: -1 }, { rootHint: 'H' }, { key: 'X major' }, { maxResult: 1 }]) assert.throws(() => a.detect([], bad));
+  for (const bad of [
+    { useFlats: 'false' },
+    { allowRootless: 1 },
+    { ranking: 'anything' },
+    { maxExtraNotes: 3 },
+    { ambiguityThreshold: -1 },
+    { rootHint: 'H' },
+    { key: 'X major' },
+    { maxResult: 1 },
+  ])
+    assert.throws(() => a.detect([], bad));
   assert.equal(new ChordAnalyzer({ maxResults: undefined }).detect([40], { useFlats: undefined })[0].name, 'C4');
   assert.throws(() => a.detect([], null), TypeError);
   assert.throws(() => new ChordAnalyzer({ templates: null }), TypeError);
   assert.throws(() => new ChordAnalyzer({ cacheSize: -1 }), RangeError);
-  assert.throws(() => { a.useFlats = 1; }, TypeError);
-  assert.throws(() => { a.maxResults = -1; }, RangeError);
+  assert.throws(() => {
+    a.useFlats = 1;
+  }, TypeError);
+  assert.throws(() => {
+    a.maxResults = -1;
+  }, RangeError);
   a.useFlats = true;
   a.maxResults = 1;
   assert.equal(a.detect([41, 45, 48])[0].name, 'Db');
@@ -50,7 +64,10 @@ test('complete simple interpretations win by default; bass and root hints remain
   assert.equal(a.detectNotes(notes, { ranking: 'bass' })[0].name, 'Eb6');
   assert.equal(a.detectNotes(notes, { rootHint: 'Eb' })[0].name, 'Eb6');
   const result = a.detectNotes(notes)[0];
-  assert.equal(Object.values(result.scoreBreakdown).reduce((a, b) => a + b), result.score);
+  assert.equal(
+    Object.values(result.scoreBreakdown).reduce((sum, part) => sum + part),
+    result.score,
+  );
   assert.equal(result.exact, true);
   assert.equal(result.matchedCount, 3);
   assert.deepEqual(result.matchedIntervals, ['R', 'b3', '5']);
@@ -77,16 +94,27 @@ test('played, theoretical, matched, omitted, and extra tones stay distinct', () 
   const a = new ChordAnalyzer();
   const shell = a.detectNotes(['C4', 'E4', 'B4'])[0];
   assert.equal(shell.name, 'Cmaj7');
-  assert.deepEqual(shell.chordNotes.map(n => n.name), ['C', 'E', 'G', 'B']);
-  assert.deepEqual(shell.playedNotes.map(n => n.name), ['C', 'E', 'B']);
+  assert.deepEqual(
+    shell.chordNotes.map((n) => n.name),
+    ['C', 'E', 'G', 'B'],
+  );
+  assert.deepEqual(
+    shell.playedNotes.map((n) => n.name),
+    ['C', 'E', 'B'],
+  );
   assert.deepEqual(shell.omittedNotes, [{ name: 'G', pitchClass: 7, interval: '5' }]);
   assert.equal(shell.exact, false);
   assert.equal(shell.omittedCount, 1);
   assert.match(shell.explanation, /5 omitted/);
   const cluster = ['C4', 'Db4', 'E4', 'G4'];
-  assert.ok(!a.detectNotes(cluster).some(c => c.symbol === '' && c.root === 'C'));
-  const tolerant = a.detectNotes(cluster, { maxExtraNotes: 1, rootHint: 'C', useFlats: true }).find(c => c.symbol === '' && c.root === 'C');
-  assert.deepEqual(tolerant.extraNotes.map(n => n.fullName), ['Db4']);
+  assert.ok(!a.detectNotes(cluster).some((c) => c.symbol === '' && c.root === 'C'));
+  const tolerant = a
+    .detectNotes(cluster, { maxExtraNotes: 1, rootHint: 'C', useFlats: true })
+    .find((c) => c.symbol === '' && c.root === 'C');
+  assert.deepEqual(
+    tolerant.extraNotes.map((n) => n.fullName),
+    ['Db4'],
+  );
   assert.equal(tolerant.matchedCount, 3);
   assert.equal(tolerant.exact, false);
   assert.match(tolerant.explanation, /outside this chord/);
@@ -95,15 +123,15 @@ test('played, theoretical, matched, omitted, and extra tones stay distinct', () 
 test('rootless inference is opt-in, constrained by guide tones, and respects context', () => {
   const a = new ChordAnalyzer();
   const notes = ['E3', 'G3', 'Bb3', 'D4'];
-  assert.ok(!a.detectNotes(notes).some(c => c.root === 'C'));
+  assert.ok(!a.detectNotes(notes).some((c) => c.root === 'C'));
   assert.equal(a.detectNotes(notes, { allowRootless: true })[0].name, 'Em7b5');
   const result = a.detectNotes(notes, { allowRootless: true, rootHint: 'C' })[0];
   assert.equal(result.name, 'C9/E');
   assert.equal(result.rootMissing, true);
-  assert.ok(result.omittedNotes.some(n => n.interval === 'R'));
+  assert.ok(result.omittedNotes.some((n) => n.interval === 'R'));
   assert.match(result.explanation, /root inferred, not played/);
-  assert.ok(!a.detectNotes(['E4', 'G4'], { allowRootless: true }).some(c => c.rootMissing));
-  assert.ok(!a.detectNotes(['D4', 'F4', 'Bb4'], { allowRootless: true }).some(c => c.root === 'C'));
+  assert.ok(!a.detectNotes(['E4', 'G4'], { allowRootless: true }).some((c) => c.rootMissing));
+  assert.ok(!a.detectNotes(['D4', 'F4', 'Bb4'], { allowRootless: true }).some((c) => c.root === 'C'));
   assert.equal(a.detectNotes(['Db4', 'F4', 'Ab4'], { key: 'Db major' })[0].root, 'Db');
 });
 
@@ -114,7 +142,7 @@ test('analysis distinguishes silence, single notes, octaves, intervals, incomple
   assert.equal(a.analyze([28, 40]).status, 'octaves');
   assert.equal(a.analyzeNotes(['C4', 'E4']).interval.name, 'Major 3rd');
   assert.equal(a.analyzeNotes(['C4', 'E4']).status, 'interval');
-  assert.equal(a.analyzeNotes(['C4', 'D5']).interval.name, 'Major 2nd + 1 octave');
+  assert.equal(a.analyzeNotes(['C4', 'D5']).interval.name, 'Major 9th');
   assert.equal(a.analyzeNotes(['C4', 'C6']).interval.name, '2 octaves');
   assert.equal(a.analyzeNotes(['C4', 'Db4', 'D4']).status, 'unknown');
   const result = a.analyzeNotes(['C4', 'E4'], { allowIncomplete: true }).results[0];
@@ -158,22 +186,23 @@ test('bounded matching cache ignores voicing, formatting and result count; retur
 test('every template survives every transposition, bass position and permitted omission', () => {
   const a = new ChordAnalyzer({ maxResults: 1000 });
   let count = 0;
-  for (let root = 0; root < 12; root++) for (const t of CHORD_TEMPLATES) {
-    const optional = t.intervals.filter(iv => !t.required.includes(iv));
-    for (let mask = 0; mask < (1 << optional.length); mask++) {
-      const ivs = [...t.required, ...optional.filter((_, i) => mask & (1 << i))];
-      for (const bass of ivs) {
-        const keys = ivs.map(iv => 28 + root + iv + (iv < bass ? 12 : 0));
-        const candidates = a.detect(keys);
-        const candidate = candidates.find(c => c.rootPitchClass === root && c.symbol === t.symbol);
-        assert.ok(candidate, `${root} ${t.symbol}, bass ${bass}, ${ivs}`);
-        assert.equal(candidate.omittedCount, t.intervals.length - ivs.length);
-        assert.equal(candidate.exact, ivs.length === t.intervals.length);
-        for (const n of candidate.chordNotes) assert.equal(parseNote(n.name).pitch, n.pitchClass);
-        count++;
+  for (let root = 0; root < 12; root++)
+    for (const t of CHORD_TEMPLATES) {
+      const optional = t.intervals.filter((iv) => !t.required.includes(iv));
+      for (let mask = 0; mask < 1 << optional.length; mask++) {
+        const ivs = [...t.required, ...optional.filter((_, i) => mask & (1 << i))];
+        for (const bass of ivs) {
+          const keys = ivs.map((iv) => 28 + root + iv + (iv < bass ? 12 : 0));
+          const candidates = a.detect(keys);
+          const candidate = candidates.find((c) => c.rootPitchClass === root && c.symbol === t.symbol);
+          assert.ok(candidate, `${root} ${t.symbol}, bass ${bass}, ${ivs}`);
+          assert.equal(candidate.omittedCount, t.intervals.length - ivs.length);
+          assert.equal(candidate.exact, ivs.length === t.intervals.length);
+          for (const n of candidate.chordNotes) assert.equal(parseNote(n.name).pitch, n.pitchClass);
+          count++;
+        }
       }
     }
-  }
   assert.ok(count > 6432);
 });
 
@@ -181,23 +210,46 @@ test('all 24,576 pitch-set/bass combinations are deterministic and structurally 
   const a = new ChordAnalyzer({ maxResults: 2 });
   let count = 0;
   for (let mask = 1; mask < 4096; mask++) {
-    const pcs = Array.from({ length: 12 }, (_, pc) => pc).filter(pc => mask & (1 << pc));
+    const pcs = Array.from({ length: 12 }, (_, pc) => pc).filter((pc) => mask & (1 << pc));
     for (const bass of pcs) {
-      const midi = pcs.map(pc => 48 + pc + (pc < bass ? 12 : 0));
+      const midi = pcs.map((pc) => 48 + pc + (pc < bass ? 12 : 0));
       const results = a.detectMidi(midi);
       assert.deepEqual(results, a.detectMidi([...midi].reverse()));
       for (const r of results) {
         assert.equal(r.bassPitchClass, bass);
         assert.ok(Number.isFinite(r.score));
         if (r.kind !== 'chord') continue;
-        assert.ok(r.playedNotes.every(n => parseNote(n.name).pitch === n.pitchClass));
+        assert.ok(r.playedNotes.every((n) => parseNote(n.name).pitch === n.pitchClass));
         assert.equal(r.omittedNotes.length, r.omittedCount);
-        assert.ok(r.omittedNotes.every(n => !pcs.includes(n.pitchClass)));
-        const t = CHORD_TEMPLATES.find(t => t.symbol === r.symbol);
-        assert.ok(pcs.every(pc => t.intervals.includes(mod12(pc - r.rootPitchClass)) || pc === bass && r.inversion === -1));
+        assert.ok(r.omittedNotes.every((n) => !pcs.includes(n.pitchClass)));
+        const t = CHORD_TEMPLATES.find((template) => template.symbol === r.symbol);
+        assert.ok(
+          pcs.every((pc) => t.intervals.includes(mod12(pc - r.rootPitchClass)) || (pc === bass && r.inversion === -1)),
+        );
       }
       count++;
     }
+  }
+  assert.equal(count, 24576);
+});
+
+test('every pitch set over every bass is read the same way in all twelve transpositions', () => {
+  const a = new ChordAnalyzer();
+  const read = (intervals, bass) =>
+    a.detectMidi(intervals.map((iv) => 48 + bass + iv)).map((r) => ({
+      kind: r.kind,
+      symbol: r.symbol,
+      root: r.kind === 'chord' ? mod12(r.rootPitchClass - bass) : null,
+      score: r.score,
+      omitted: r.omittedCount,
+    }));
+  let count = 0;
+  for (let mask = 1; mask < 4096; mask += 2) {
+    const intervals = Array.from({ length: 12 }, (_, iv) => iv).filter((iv) => mask & (1 << iv));
+    const expected = read(intervals, 0);
+    count++;
+    for (let bass = 1; bass < 12; bass++, count++)
+      assert.deepEqual(read(intervals, bass), expected, `${intervals} +${bass}`);
   }
   assert.equal(count, 24576);
 });

@@ -1,0 +1,5 @@
+node_modules/
+coverage/
+package-lock.json
+# Markdown is hand-wrapped, and CHORDS.md is generated.
+*.md
